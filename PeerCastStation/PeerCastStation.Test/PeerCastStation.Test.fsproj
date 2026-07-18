@@ -46,6 +46,7 @@
     <Compile Include="Atom.fs" />
     <Compile Include="CoreTests.fs" />
     <Compile Include="FLVTests.fs" />
+    <Compile Include="HLSTests.fs" />
     <Compile Include="OWINTest.fs" />
     <Compile Include="ChannelTests.fs" />
     <Compile Include="HttpTests.fs" />

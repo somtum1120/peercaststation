@@ -13,11 +13,13 @@ namespace PeerCastStation.HTTP
     public readonly int Index;
     public readonly ReadOnlyMemory<byte>? Data;
     public readonly double Duration;
-    public HLSSegment(int index, ReadOnlyMemory<byte>? data, double duration)
+    public readonly bool StartsWithKeyFrame;
+    public HLSSegment(int index, ReadOnlyMemory<byte>? data, double duration, bool startsWithKeyFrame = false)
     {
       Index = index;
       Data = data;
       Duration = duration;
+      StartsWithKeyFrame = startsWithKeyFrame;
     }
   }
 
@@ -29,10 +31,11 @@ namespace PeerCastStation.HTTP
       private HTTPLiveStreamingSegmenter owner;
       private Content header;
       private MemoryStream segmentBuffer = new MemoryStream();
-      private Ringbuffer<HLSSegment> segments = new Ringbuffer<HLSSegment>(5);
+      private Ringbuffer<HLSSegment> segments = new Ringbuffer<HLSSegment>(8);
       private TaskCompletionSource<Ringbuffer<HLSSegment>> readyEvent = new TaskCompletionSource<Ringbuffer<HLSSegment>>();
       private bool keyframeFound = false;
-      private double? lastPcr = null;
+      private double? segmentStartPcr = null;
+      private bool segmentStartsWithKeyFrame = false;
       private bool completed = false;
 
       public SegmentList(HTTPLiveStreamingSegmenter owner, Content header)
@@ -49,7 +52,7 @@ namespace PeerCastStation.HTTP
         var buf = Interlocked.Exchange(ref segmentBuffer, newbuf);
         buf.Close();
         lock (segments) {
-          segments.Add(owner.AllocateSegment(buf.ToArray(), duration));
+          segments.Add(owner.AllocateSegment(buf.ToArray(), duration, segmentStartsWithKeyFrame));
           readyEvent.TrySetResult(segments);
         }
       }
@@ -60,13 +63,19 @@ namespace PeerCastStation.HTTP
         for (int r=0; r<content.Data.Length; r+=188) {
           var bytes188 = content.Data.Span.Slice(r, 188);
           var tsPacket = new TSPacket(bytes188);
-          if (tsPacket.keyframe) {
-            if (lastPcr.HasValue) {
-              var duration = tsPacket.program_clock_reference - lastPcr.Value;
-              FlushSegment(duration);
-            }
+          var isVideoStart = tsPacket.video_block && tsPacket.program_clock_reference >= 0.0;
+          if (!keyframeFound && tsPacket.keyframe) {
             keyframeFound = true;
-            lastPcr = tsPacket.program_clock_reference;
+            segmentStartPcr = tsPacket.program_clock_reference;
+            segmentStartsWithKeyFrame = true;
+          }
+          else if (keyframeFound && isVideoStart && segmentStartPcr.HasValue) {
+            var duration = tsPacket.program_clock_reference - segmentStartPcr.Value;
+            if (duration > 0.0 && (duration >= SegmentDuration || tsPacket.keyframe)) {
+              FlushSegment(duration);
+              segmentStartPcr = tsPacket.program_clock_reference;
+              segmentStartsWithKeyFrame = tsPacket.keyframe;
+            }
           }
           if (keyframeFound) {
             segmentBuffer.Write(bytes188);
@@ -95,6 +104,7 @@ namespace PeerCastStation.HTTP
           return segments.ToArray();
         }
       }
+
     }
 
     class WaitableContainer<T>
@@ -127,7 +137,8 @@ namespace PeerCastStation.HTTP
       }
     }
 
-    private double targetDuration = 2.0;
+    private const double SegmentDuration = 2.0;
+    private double targetDuration = SegmentDuration;
     public double TargetDuration { get { return targetDuration; } }
     protected Logger Logger { get; private set; } = new Logger(nameof(HTTPLiveStreamingSegmenter));
     private int segmentIndex = 1;
@@ -145,12 +156,12 @@ namespace PeerCastStation.HTTP
       }
     }
 
-    private HLSSegment AllocateSegment(byte[] data, double duration)
+    private HLSSegment AllocateSegment(byte[] data, double duration, bool startsWithKeyFrame)
     {
       var index = Interlocked.Increment(ref segmentIndex);
       InterlockedMax(ref targetDuration, duration);
       Logger.Debug("HLSSegment: index:{0} duration:{1}", index, duration);
-      return new HLSSegment(index, data, duration);
+      return new HLSSegment(index, data, duration, startsWithKeyFrame);
     }
 
     public void OnChannelInfo(ChannelInfo channel_info)
@@ -187,7 +198,33 @@ namespace PeerCastStation.HTTP
       }
     }
 
+    public async Task<IList<HLSSegment>> GetPlaylistSegmentsAsync(int? playlistStartIndex, CancellationToken cancellationToken)
+    {
+      var allSegments = (await GetSegmentsAsync(cancellationToken).ConfigureAwait(false)).ToArray();
+      var playlistStart = -1;
+      if (playlistStartIndex.HasValue) {
+        playlistStart = Array.FindIndex(
+          allSegments,
+          segment => segment.Index == playlistStartIndex.Value
+        );
+        if (playlistStart < 0) {
+          playlistStart = Array.FindIndex(
+            allSegments,
+            segment => segment.Data != null && segment.StartsWithKeyFrame
+          );
+        }
+      }
+      else {
+        playlistStart = Array.FindLastIndex(
+          allSegments,
+          segment => segment.Data != null && segment.StartsWithKeyFrame
+        );
+      }
+      if (playlistStart < 0) {
+        return new HLSSegment[0];
+      }
+      return allSegments.Skip(playlistStart).ToArray();
+    }
+
   }
 }
-
-

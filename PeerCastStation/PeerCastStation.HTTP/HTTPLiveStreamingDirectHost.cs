@@ -2,6 +2,7 @@
 using PeerCastStation.Core.Http;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Text.RegularExpressions;
@@ -24,14 +25,14 @@ namespace PeerCastStation.HTTP
         Channel = channel;
       }
 
-      public async Task<byte[]> CreatePlayListAsync(Uri baseuri, IEnumerable<KeyValuePair<string,string>> parameters, HTTPLiveStreamingSegmenter segmenter, CancellationToken cancellationToken)
+      public async Task<byte[]> CreatePlayListAsync(Uri baseuri, IEnumerable<KeyValuePair<string,string>> parameters, HLSChannelSink subscription, CancellationToken cancellationToken)
       {
         var res = new System.Text.StringBuilder();
-        var segments = await segmenter.GetSegmentsAsync(cancellationToken).ConfigureAwait(false);
+        var segments = await subscription.GetPlaylistSegmentsAsync(cancellationToken).ConfigureAwait(false);
         res.AppendLine("#EXTM3U");
         res.AppendLine("#EXT-X-VERSION:3");
         res.AppendLine("#EXT-X-ALLOW-CACHE:NO");
-        res.AppendLine($"#EXT-X-TARGETDURATION:{segmenter.TargetDuration}");
+        res.AppendLine($"#EXT-X-TARGETDURATION:{Math.Max(1, (int)Math.Ceiling(subscription.Segmenter.TargetDuration))}");
         res.AppendLine($"#EXT-X-MEDIA-SEQUENCE:{segments.FirstOrDefault().Index}");
         var queries = String.Join("&", parameters.Select(kv => Uri.EscapeDataString(kv.Key) + "=" + Uri.EscapeDataString(kv.Value)));
         foreach (var seg in segments) {
@@ -44,7 +45,7 @@ namespace PeerCastStation.HTTP
             if (queries!="") {
               url.Query = queries;
             }
-            res.AppendLine("#EXTINF:" + seg.Duration.ToString("F2") + ",");
+            res.AppendLine("#EXTINF:" + seg.Duration.ToString("F3", CultureInfo.InvariantCulture) + ",");
             res.AppendLine(url.ToString());
           }
         }
@@ -224,6 +225,7 @@ namespace PeerCastStation.HTTP
       private IContextHolder<HLSContentSink> contentSink;
       private IDisposable subscription;
       private StopReason stopReason = StopReason.None;
+      private int? playlistStartIndex = null;
 
       public string SessionId {
         get { return session.SessionId; }
@@ -237,6 +239,16 @@ namespace PeerCastStation.HTTP
 
       public HTTPLiveStreamingSegmenter Segmenter {
         get { return contentSink.Context.Segmenter; }
+      }
+
+      public async Task<IList<HLSSegment>> GetPlaylistSegmentsAsync(CancellationToken cancellationToken)
+      {
+        var segments = await Segmenter.GetPlaylistSegmentsAsync(playlistStartIndex, cancellationToken).ConfigureAwait(false);
+        var firstSegment = segments.FirstOrDefault(segment => segment.Data != null);
+        if (firstSegment.Index != 0) {
+          playlistStartIndex = firstSegment.Index;
+        }
+        return segments;
       }
 
       private HLSChannelSink(HTTPLiveStreamingDirectOwinApp owner, OwinEnvironment ctx, (Channel,string) session)
@@ -412,13 +424,13 @@ namespace PeerCastStation.HTTP
                 { "auth", acinfo.AuthenticationKey.GetToken() },
                 { "session", subscription.SessionId },
               };
-              body = await pls.CreatePlayListAsync(baseuri, parameters, subscription.Segmenter, cts.Token).ConfigureAwait(false);
+              body = await pls.CreatePlayListAsync(baseuri, parameters, subscription, cts.Token).ConfigureAwait(false);
             }
             else {
               var parameters = new Dictionary<string, string>() {
                 { "session", subscription.SessionId },
               };
-              body = await pls.CreatePlayListAsync(baseuri, parameters, subscription.Segmenter, cts.Token).ConfigureAwait(false);
+              body = await pls.CreatePlayListAsync(baseuri, parameters, subscription, cts.Token).ConfigureAwait(false);
             }
           }
         }

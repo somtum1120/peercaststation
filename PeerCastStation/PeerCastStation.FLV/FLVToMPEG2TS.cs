@@ -941,7 +941,7 @@ namespace PeerCastStation.FLV
         writer.WriteTSPackets(
           VideoPID,
           msg.IsKeyFrame() || idr,
-          idr ? (TSTimeStamp?)TSTimeStamp.FromMilliseconds(dts) : null,
+          TSTimeStamp.FromMilliseconds(dts),
           pes_packet.ToArray()
         );
       }
