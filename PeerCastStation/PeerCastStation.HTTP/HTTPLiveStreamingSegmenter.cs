@@ -210,7 +210,7 @@ namespace PeerCastStation.HTTP
         if (playlistStart < 0) {
           playlistStart = Array.FindIndex(
             allSegments,
-            segment => segment.Data != null && segment.StartsWithKeyFrame
+            segment => segment.Data != null
           );
         }
       }
